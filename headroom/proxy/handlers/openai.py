@@ -1958,6 +1958,35 @@ class OpenAIHandlerMixin:
                 if mem_tools_injected:
                     memory_tools_injected = True
                     logger.info(f"[{request_id}] Memory: Injected memory tools (openai)")
+                    # Add memory instruction to system message so the model knows
+                    # when to call memory_save / memory_search.
+                    mem_instruction = (
+                        "\n\n## Persistent Memory\n"
+                        "You have access to persistent memory via memory_search and "
+                        "memory_save tools. These store and retrieve knowledge across sessions.\n\n"
+                        "- Call memory_search at the start of conversations that reference "
+                        "past context (user preferences, prior decisions, project details).\n"
+                        "- Call memory_save to store any important facts, preferences, "
+                        "decisions, or context the user mentions that would be useful in "
+                        "future sessions (name, language preferences, projects, goals, etc.).\n"
+                        "- Always save user-provided personal or project information."
+                    )
+                    # Find existing system message and append, or insert a new one.
+                    sys_idx = next(
+                        (i for i, m in enumerate(optimized_messages) if m.get("role") == "system"),
+                        None,
+                    )
+                    if sys_idx is not None:
+                        existing = optimized_messages[sys_idx].get("content", "")
+                        if isinstance(existing, str):
+                            optimized_messages[sys_idx] = {
+                                **optimized_messages[sys_idx],
+                                "content": existing + mem_instruction,
+                            }
+                    else:
+                        optimized_messages = [
+                            {"role": "system", "content": mem_instruction.strip()}
+                        ] + list(optimized_messages)
             except Exception as e:
                 logger.warning(f"[{request_id}] Memory injection failed: {e}")
 
@@ -2478,6 +2507,46 @@ class OpenAIHandlerMixin:
                             )
                     except Exception as e:
                         logger.warning(f"[{request_id}] Memory tool handling failed: {e}")
+
+                # Auto-save conversation to memory for backends that support it
+                # (qdrant-neo4j / DirectMem0Adapter). Fires in the background so
+                # it does not add latency to the response. Only runs when memory
+                # is active, a user_id is present, and the response was successful.
+                if (
+                    self.memory_handler
+                    and memory_user_id
+                    and resp_json
+                    and response.status_code == 200
+                    and hasattr(self.memory_handler, "add_conversation")
+                ):
+                    # Build conversation: original user messages + assistant reply
+                    assistant_reply = resp_json.get("choices", [{}])[0].get("message", {})
+                    convo_for_memory = list(original_client_messages)
+                    if assistant_reply.get("content"):
+                        convo_for_memory.append(
+                            {"role": "assistant", "content": assistant_reply["content"]}
+                        )
+                    elif assistant_reply.get("reasoning_content"):
+                        # Some local models (e.g. Gemma QAT) use reasoning_content
+                        convo_for_memory.append(
+                            {
+                                "role": "assistant",
+                                "content": assistant_reply["reasoning_content"],
+                            }
+                        )
+                    if len(convo_for_memory) >= 1:
+                        asyncio.create_task(
+                            self.memory_handler.add_conversation(
+                                convo_for_memory,
+                                user_id=memory_user_id,
+                                session_id=None,
+                                request_context=memory_request_ctx,
+                            )
+                        )
+                        logger.info(
+                            f"[{request_id}] Memory: auto-save conversation "
+                            f"({len(convo_for_memory)} msgs) for user {memory_user_id}"
+                        )
 
                 # Cache
                 if self.cache and response.status_code == 200:

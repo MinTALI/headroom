@@ -311,6 +311,35 @@ def _selected_context_tool() -> str:
     ),
 )
 @click.option(
+    "--memory-backend",
+    type=click.Choice(["local", "qdrant-neo4j"], case_sensitive=False),
+    default=None,
+    envvar="HEADROOM_MEMORY_BACKEND",
+    help=(
+        "Memory storage backend. 'local' (default): embedded SQLite+HNSW. "
+        "'qdrant-neo4j': Qdrant for vectors + Neo4j for graph relationships. "
+        "Also reads HEADROOM_MEMORY_BACKEND."
+    ),
+)
+@click.option(
+    "--memory-neo4j-uri",
+    default=None,
+    envvar="HEADROOM_MEMORY_NEO4J_URI",
+    help="Neo4j URI for the qdrant-neo4j backend (default: neo4j://localhost:7687). Also reads HEADROOM_MEMORY_NEO4J_URI.",
+)
+@click.option(
+    "--memory-neo4j-user",
+    default=None,
+    envvar="HEADROOM_MEMORY_NEO4J_USER",
+    help="Neo4j username for the qdrant-neo4j backend (default: neo4j). Also reads HEADROOM_MEMORY_NEO4J_USER.",
+)
+@click.option(
+    "--memory-neo4j-password",
+    default=None,
+    envvar="HEADROOM_MEMORY_NEO4J_PASSWORD",
+    help="Neo4j password for the qdrant-neo4j backend. Also reads HEADROOM_MEMORY_NEO4J_PASSWORD.",
+)
+@click.option(
     "--memory-db-path",
     default="",
     help=(
@@ -514,6 +543,10 @@ def proxy(
     memory_qdrant_host: str | None,
     memory_qdrant_port: int | None,
     memory_qdrant_api_key: str | None,
+    memory_backend: str | None,
+    memory_neo4j_uri: str | None,
+    memory_neo4j_user: str | None,
+    memory_neo4j_password: str | None,
     learn: bool,
     no_learn: bool,
     min_evidence: int | None,
@@ -621,9 +654,9 @@ def proxy(
     # License key for managed/enterprise deployments (optional)
     license_key = os.environ.get("HEADROOM_LICENSE_KEY")
 
-    # Qdrant connection for the qdrant-neo4j backend. CLI flags default
+    # Qdrant/Neo4j connection for the qdrant-neo4j backend. CLI flags default
     # to None; when omitted we let ProxyConfig's default_factory resolve
-    # HEADROOM_QDRANT_* env vars. Explicit CLI values win over env.
+    # HEADROOM_QDRANT_* / HEADROOM_MEMORY_NEO4J_* env vars. Explicit CLI values win.
     qdrant_overrides: dict[str, Any] = {}
     if memory_qdrant_url is not None:
         qdrant_overrides["memory_qdrant_url"] = memory_qdrant_url
@@ -633,6 +666,14 @@ def proxy(
         qdrant_overrides["memory_qdrant_port"] = memory_qdrant_port
     if memory_qdrant_api_key is not None:
         qdrant_overrides["memory_qdrant_api_key"] = memory_qdrant_api_key
+    if memory_backend is not None:
+        qdrant_overrides["memory_backend"] = memory_backend
+    if memory_neo4j_uri is not None:
+        qdrant_overrides["memory_neo4j_uri"] = memory_neo4j_uri
+    if memory_neo4j_user is not None:
+        qdrant_overrides["memory_neo4j_user"] = memory_neo4j_user
+    if memory_neo4j_password is not None:
+        qdrant_overrides["memory_neo4j_password"] = memory_neo4j_password
 
     config = ProxyConfig(
         host=host,

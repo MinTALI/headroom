@@ -23,6 +23,15 @@ RUN apt-get update && \
     patchelf \
   && rm -rf /var/lib/apt/lists/*
 
+# Inject corporate CA (Zscaler) so curl, rustup, pip, and httpx all trust it
+#COPY zscaler.crt /usr/local/share/ca-certificates/zscaler.crt
+#RUN update-ca-certificates
+
+# Point Python ssl and httpx at the system bundle (which now includes Zscaler)
+#ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+#    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+#    CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+
 RUN python -m pip install --no-cache-dir uv==${UV_VERSION}
 
 # Rust toolchain for the headroom._core extension. With single-wheel
@@ -45,7 +54,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
 COPY headroom/ headroom/
 
-ARG HEADROOM_EXTRAS=proxy,code
+ARG HEADROOM_EXTRAS=proxy,code,memory-stack
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/build/target \

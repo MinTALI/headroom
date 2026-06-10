@@ -6,11 +6,34 @@ Extracted from server.py to keep the codebase maintainable.
 
 from __future__ import annotations
 
+import os
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
 from headroom.memory import qdrant_env
+
+
+def _memory_backend_env() -> Literal["local", "qdrant-neo4j"]:
+    """Read HEADROOM_MEMORY_BACKEND env var. Defaults to 'local'."""
+    val = os.environ.get("HEADROOM_MEMORY_BACKEND", "local").strip()
+    if val not in ("local", "qdrant-neo4j"):
+        raise ValueError(
+            f"HEADROOM_MEMORY_BACKEND={val!r} is invalid; expected 'local' or 'qdrant-neo4j'"
+        )
+    return val  # type: ignore[return-value]
+
+
+def _neo4j_uri_env() -> str:
+    return os.environ.get("HEADROOM_MEMORY_NEO4J_URI", "neo4j://localhost:7687").strip()
+
+
+def _neo4j_user_env() -> str:
+    return os.environ.get("HEADROOM_MEMORY_NEO4J_USER", "neo4j").strip()
+
+
+def _neo4j_password_env() -> str:
+    return os.environ.get("HEADROOM_MEMORY_NEO4J_PASSWORD", "").strip()
 from headroom.providers.registry import ProviderApiOverrides
 
 # =============================================================================
@@ -209,7 +232,7 @@ class ProxyConfig:
 
     # Memory System
     memory_enabled: bool = False
-    memory_backend: Literal["local", "qdrant-neo4j"] = "local"
+    memory_backend: Literal["local", "qdrant-neo4j"] = field(default_factory=_memory_backend_env)
     memory_db_path: str = ""  # Empty = auto: {cwd}/.headroom/memory.db
     # Per-project memory routing (GH #462). ``project`` (the new default)
     # gives each resolved workspace its own SQLite DB so cross-project
@@ -239,9 +262,9 @@ class ProxyConfig:
     memory_qdrant_host: str = field(default_factory=qdrant_env.qdrant_env_host)
     memory_qdrant_port: int = field(default_factory=qdrant_env.qdrant_env_port)
     memory_qdrant_api_key: str | None = field(default_factory=qdrant_env.qdrant_env_api_key)
-    memory_neo4j_uri: str = "neo4j://localhost:7687"
-    memory_neo4j_user: str = "neo4j"
-    memory_neo4j_password: str = ""
+    memory_neo4j_uri: str = field(default_factory=_neo4j_uri_env)
+    memory_neo4j_user: str = field(default_factory=_neo4j_user_env)
+    memory_neo4j_password: str = field(default_factory=_neo4j_password_env)
     memory_bridge_enabled: bool = False
     memory_bridge_md_paths: list[str] = field(default_factory=list)
     memory_bridge_md_format: str = "auto"

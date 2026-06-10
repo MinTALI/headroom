@@ -29,6 +29,7 @@ import enum
 import inspect
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -404,6 +405,49 @@ class MemoryHandler:
                     self.config.qdrant_url or f"{self.config.qdrant_host}:{self.config.qdrant_port}"
                 )
                 logger.info(f"Memory: Initialized Qdrant+Neo4j backend ({qdrant_target})")
+
+                # Wire up a lightweight scope resolver so _resolve_for_request can
+                # honour x-headroom-project-id / x-headroom-cwd for project partitioning.
+                # BackendRouter is file-based (LocalBackend), so we attach a minimal
+                # object that only exposes _resolve_scope via ProjectResolver.
+                from headroom.memory.storage_router import (
+                    ProjectResolver as _ProjectResolver,
+                    ResolvedScope as _ResolvedScope,
+                )
+
+                _storage_mode = self.config.storage_mode
+                _global_db = Path(self.config.db_path).resolve() if self.config.db_path else Path("/tmp/headroom_qdrant.db")
+
+                class _QdrantScopeRouter:
+                    """Minimal scope resolver for the qdrant-neo4j backend."""
+                    def __init__(self) -> None:
+                        self._resolver = _ProjectResolver()
+
+                    def _resolve_scope(self, ctx: RequestContext) -> _ResolvedScope:  # type: ignore[override]
+                        if _storage_mode is MemoryStorageMode.GLOBAL:
+                            return _ResolvedScope(
+                                mode=MemoryStorageMode.GLOBAL,
+                                db_path=_global_db,
+                                display_name="global",
+                                project_key=None,
+                            )
+                        ident = self._resolver.resolve(ctx)
+                        if ident is None:
+                            return _ResolvedScope(
+                                mode=_storage_mode,
+                                db_path=_global_db,
+                                display_name="<unresolved>",
+                                project_key=None,
+                            )
+                        project_key, display_name = ident
+                        return _ResolvedScope(
+                            mode=_storage_mode,
+                            db_path=_global_db,
+                            display_name=display_name,
+                            project_key=project_key,
+                        )
+
+                self._router = _QdrantScopeRouter()  # type: ignore[assignment]
             except ImportError as e:
                 logger.error(
                     f"Memory: Failed to import qdrant-neo4j dependencies: {e}. "
@@ -613,16 +657,34 @@ class MemoryHandler:
             backend, scope = self._router.backend_for(request_context)
             return backend, scope, base_user_id
 
-        # Non-local backends: derive scope but keep one shared backend
-        # and compose the user_id so the partition lives in the user_id
-        # column instead of in a separate file.
+        # Non-local backends (qdrant-neo4j): derive scope but keep one shared backend.
+        #
+        # Partitioning strategy is controlled by HEADROOM_QDRANT_PARTITION env var:
+        #
+        #   "project"       — partition by project_key only.  All team members on
+        #                     the same repo share one knowledge base (repo-scoped KB).
+        #                     Falls back to bare user_id when no project is detected.
+        #
+        #   "user_project"  — partition by "user::project_key" (original behaviour).
+        #                     Each user has their own memory silo per project.
+        #                     Falls back to bare user_id when no project is detected.
+        #
+        # Default: "project"
+        partition_mode = os.environ.get("HEADROOM_QDRANT_PARTITION", "project").strip().lower()
+
         scope = self._router._resolve_scope(request_context)
-        composed = (
-            base_user_id
-            if scope.project_key is None or scope.mode is MemoryStorageMode.GLOBAL
-            else f"{base_user_id}::{scope.project_key}"
-        )
-        return self._backend, scope, composed
+
+        if scope.mode is MemoryStorageMode.GLOBAL or scope.project_key is None:
+            # No project context — fall back to bare user_id in both modes.
+            effective = base_user_id
+        elif partition_mode == "user_project":
+            # Per-user per-project silo: "alice::my-repo"
+            effective = f"{base_user_id}::{scope.project_key}"
+        else:
+            # Project-only (default): shared team KB per repo: "my-repo"
+            effective = scope.project_key
+
+        return self._backend, scope, effective
 
     @staticmethod
     def _format_memory_block_header(scope: ResolvedScope | None) -> str:
@@ -2312,6 +2374,43 @@ To SAVE: create /memories/<topic>.txt "content"
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning(f"Memory: embedder warm-up failed (non-fatal): {exc}")
             return False
+
+    async def add_conversation(
+        self,
+        messages: list[dict],
+        user_id: str,
+        session_id: str | None = None,
+        request_context: RequestContext | None = None,
+    ) -> None:
+        """Auto-save a conversation to memory using the backend's fact extraction.
+
+        Only implemented for the ``qdrant-neo4j`` backend (DirectMem0Adapter).
+        Other backends are no-ops — they rely on the model calling memory_save tool.
+
+        Uses the same user_id resolution as search_and_format_context so that
+        project-scoped memories saved here are findable on the next search.
+        """
+        await self._ensure_initialized()
+        if self._backend is None:
+            return
+        add_fn = getattr(self._backend, "add_conversation", None)
+        if add_fn is None:
+            return
+        # Resolve effective user_id the same way search does — so project-scoped
+        # partitioning matches between save and search.
+        _backend, _scope, effective_user_id = self._resolve_for_request(
+            user_id, request_context
+        )
+        try:
+            await add_fn(messages, user_id=effective_user_id, session_id=session_id)
+            logger.warning(
+                "Memory: add_conversation saved user=%s effective=%s msgs=%d",
+                user_id,
+                effective_user_id,
+                len(messages),
+            )
+        except Exception as exc:
+            logger.warning("Memory: add_conversation failed user=%s err=%s", user_id, exc)
 
     def health_status(self) -> dict[str, Any]:
         """Return a lightweight health snapshot for readiness endpoints."""

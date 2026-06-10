@@ -50,12 +50,66 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from headroom.memory import qdrant_env
+
+
+def _openai_base_url_env() -> str | None:
+    """Return OPENAI_TARGET_API_URL (LM Studio / local LLM) or None for OpenAI default."""
+    return os.environ.get("OPENAI_TARGET_API_URL") or None
+
+
+def _embedder_base_url_env() -> str | None:
+    """Return HEADROOM_EMBEDDER_URL if set, otherwise fall back to OPENAI_TARGET_API_URL.
+
+    This allows pointing embeddings at a different endpoint than the chat LLM.
+    E.g. chat → LM Studio :1234, embeddings → Ollama :11434/v1
+    """
+    return (
+        os.environ.get("HEADROOM_EMBEDDER_URL")
+        or os.environ.get("OPENAI_TARGET_API_URL")
+        or None
+    )
+
+
+def _embedder_api_key_env() -> str:
+    """Return HEADROOM_EMBEDDER_API_KEY, falling back to OPENAI_API_KEY or 'local'."""
+    return (
+        os.environ.get("HEADROOM_EMBEDDER_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or "local"
+    )
+
+
+def _openai_api_key_env() -> str:
+    """Return OPENAI_API_KEY, falling back to 'local' for local endpoints."""
+    return os.environ.get("OPENAI_API_KEY") or "local"
+
+
+def _embedder_model_env() -> str:
+    """Return HEADROOM_EMBEDDER_MODEL.
+    For LM Studio, set this to the embedding model loaded in LM Studio.
+    Defaults to nomic-embed-text (common LM Studio embedding model).
+    """
+    return os.environ.get(
+        "HEADROOM_EMBEDDER_MODEL",
+        "nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.f16.gguf",
+    )
+
+
+def _embedder_dims_env() -> int:
+    """Return HEADROOM_EMBEDDER_DIMS, defaulting to 768 (nomic-embed-text dims)."""
+    return int(os.environ.get("HEADROOM_EMBEDDER_DIMS", "768"))
+
+
+def _llm_model_env() -> str:
+    """Return HEADROOM_LLM_MODEL used for mem0 fallback path."""
+    return os.environ.get("HEADROOM_LLM_MODEL", "gpt-4o-mini")
 from headroom.memory.models import Memory
 from headroom.memory.ports import MemorySearchResult
 
@@ -111,7 +165,22 @@ class Mem0Config:
     qdrant_grpc_port: int = field(default_factory=qdrant_env.qdrant_env_grpc_port)
 
     # Embedding settings
-    embedder_model: str = "text-embedding-3-small"
+    embedder_model: str = field(default_factory=_embedder_model_env)
+    embedder_dims: int = field(default_factory=_embedder_dims_env)
+
+    # LLM settings (used by mem0 fallback path)
+    llm_model: str = field(default_factory=_llm_model_env)
+
+    # Chat LLM endpoint (used for mem0 memory extraction)
+    # Defaults to OPENAI_TARGET_API_URL
+    openai_base_url: str | None = field(default_factory=_openai_base_url_env)
+    openai_api_key: str = field(default_factory=_openai_api_key_env)
+
+    # Embeddings endpoint — can differ from the chat LLM endpoint
+    # Set HEADROOM_EMBEDDER_URL to override (e.g. point at Ollama while chat uses LM Studio)
+    # Falls back to OPENAI_TARGET_API_URL if not set
+    embedder_base_url: str | None = field(default_factory=_embedder_base_url_env)
+    embedder_api_key: str = field(default_factory=_embedder_api_key_env)
 
     # Collection settings
     collection_name: str = "headroom_memories"
@@ -165,11 +234,22 @@ class DirectMem0Adapter:
         if self._initialized:
             return
 
-        # Initialize embedder (OpenAI)
+        # Initialize embedder client.
+        # Uses embedder_base_url (HEADROOM_EMBEDDER_URL) if set,
+        # otherwise falls back to openai_base_url (OPENAI_TARGET_API_URL),
+        # otherwise uses OpenAI API.
         try:
             from openai import OpenAI
 
-            self._openai_client = OpenAI()
+            client_kwargs: dict[str, Any] = {"api_key": self._config.embedder_api_key}
+            if self._config.embedder_base_url:
+                client_kwargs["base_url"] = self._config.embedder_base_url
+                logger.info(
+                    "Memory: embedder at %s model=%s",
+                    self._config.embedder_base_url,
+                    self._config.embedder_model,
+                )
+            self._openai_client = OpenAI(**client_kwargs)
         except ImportError:
             raise ImportError(
                 "openai package not installed. Install with: pip install openai"
@@ -213,6 +293,10 @@ class DirectMem0Adapter:
 
             qdrant_provider_cfg: dict[str, Any] = {
                 "collection_name": self._config.collection_name,
+                # Pass the correct embedding dimension so Qdrant creates the
+                # collection with the right vector size. Defaults to 1536 (OpenAI)
+                # if not overridden — must match the embedder model's output dim.
+                "embedding_model_dims": self._config.embedder_dims,
             }
             if self._config.qdrant_url:
                 qdrant_provider_cfg["url"] = self._config.qdrant_url
@@ -222,6 +306,35 @@ class DirectMem0Adapter:
             if self._config.qdrant_api_key:
                 qdrant_provider_cfg["api_key"] = self._config.qdrant_api_key
 
+            # Build LLM + embedder config.
+            # When OPENAI_TARGET_API_URL is set we use mem0's native "lmstudio"
+            # embedder provider — it talks directly to LM Studio's /v1/embeddings
+            # endpoint with no OpenAI API key required.
+            llm_cfg: dict[str, Any] = {"model": self._config.llm_model}
+            if self._config.openai_base_url:
+                llm_cfg["openai_base_url"] = self._config.openai_base_url
+                llm_cfg["api_key"] = self._config.openai_api_key
+
+            if self._config.embedder_base_url:
+                # Use lmstudio provider — works with any OpenAI-compatible embedding endpoint
+                # (LM Studio, Ollama, vLLM, etc.)
+                embedder_provider = "lmstudio"
+                embedder_cfg: dict[str, Any] = {
+                    "model": self._config.embedder_model,
+                    "embedding_dims": self._config.embedder_dims,
+                    "lmstudio_base_url": self._config.embedder_base_url,
+                    "api_key": self._config.embedder_api_key,
+                }
+                logger.info(
+                    "Memory: embedder provider=lmstudio url=%s model=%s dims=%d",
+                    self._config.embedder_base_url,
+                    self._config.embedder_model,
+                    self._config.embedder_dims,
+                )
+            else:
+                embedder_provider = "openai"
+                embedder_cfg = {"model": self._config.embedder_model}
+
             mem0_config: dict[str, Any] = {
                 "vector_store": {
                     "provider": "qdrant",
@@ -229,11 +342,11 @@ class DirectMem0Adapter:
                 },
                 "llm": {
                     "provider": "openai",
-                    "config": {"model": "gpt-4o-mini"},
+                    "config": llm_cfg,
                 },
                 "embedder": {
-                    "provider": "openai",
-                    "config": {"model": self._config.embedder_model},
+                    "provider": embedder_provider,
+                    "config": embedder_cfg,
                 },
             }
 
@@ -260,7 +373,7 @@ class DirectMem0Adapter:
         await self._ensure_initialized()
 
     def _embed(self, text: str) -> list[float]:
-        """Generate embedding for text using OpenAI."""
+        """Generate embedding using LM Studio or OpenAI."""
         response = self._openai_client.embeddings.create(
             input=text,
             model=self._config.embedder_model,
@@ -767,6 +880,44 @@ class DirectMem0Adapter:
                 valid_from=now,
             )
 
+    async def add_conversation(
+        self,
+        messages: list[dict],
+        user_id: str,
+        session_id: str | None = None,
+    ) -> None:
+        """Pass a full conversation to mem0 for automatic fact extraction and storage.
+
+        This is the "auto-save" path for models that don't call memory_save tools.
+        mem0's LLM extraction reads the conversation and decides what to remember.
+
+        Args:
+            messages: List of {role, content} dicts (the conversation so far).
+            user_id: User identifier for scoping.
+            session_id: Optional session identifier.
+        """
+        await self._ensure_initialized()
+        if not self._mem0_client:
+            return
+
+        # mem0 add() accepts a list of message dicts directly
+        metadata: dict[str, Any] = {}
+        if session_id:
+            metadata["session_id"] = session_id
+
+        try:
+            await asyncio.to_thread(
+                self._mem0_client.add,
+                messages,
+                user_id=user_id,
+                metadata=metadata or None,
+            )
+            logger.info(
+                "event=add_conversation user=%s msgs=%d", user_id, len(messages)
+            )
+        except Exception as exc:
+            logger.warning("event=add_conversation_failed user=%s err=%s", user_id, exc)
+
     async def search_memories(
         self,
         query: str,
@@ -793,22 +944,85 @@ class DirectMem0Adapter:
         """
         await self._ensure_initialized()
 
-        # Use Mem0's search (no LLM calls, just embeddings)
-        results = await asyncio.to_thread(
-            self._mem0_client.search,
-            query=query,
-            user_id=user_id,
-            limit=top_k,
-        )
+        # Search mode is controlled by HEADROOM_QDRANT_SEARCH_MODE env var:
+        #
+        #   "direct" (default) — embed query + Qdrant vector search only.
+        #                        Skips Neo4j graph search. Fast: ~2-3s per call.
+        #                        Recommended for interactive use with local LLMs.
+        #
+        #   "mem0"             — full mem0.search() including Neo4j graph search.
+        #                        Richer results (graph relationships) but slow: ~20s.
+        #                        Use when graph relationship recall is critical.
+        #
+        search_mode = os.environ.get("HEADROOM_QDRANT_SEARCH_MODE", "direct").strip().lower()
+
+        if search_mode == "mem0":
+            # Full mem0 search — vector + Neo4j graph (slow, ~20s)
+            results = await asyncio.to_thread(
+                self._mem0_client.search,
+                query=query,
+                user_id=user_id,
+                limit=top_k,
+            )
+            result_list = results if isinstance(results, list) else results.get("results", [])
+            logger.info("search_mode=mem0 user=%s results=%d", user_id, len(result_list))
+        else:
+            # Direct Qdrant vector search — bypasses Neo4j, fast (~2-3s)
+            try:
+                from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+                query_vector = await asyncio.to_thread(self._embed, query)
+                raw = await asyncio.to_thread(
+                    self._qdrant_client.search,
+                    collection_name=self._config.collection_name,
+                    query_vector=query_vector,
+                    query_filter=Filter(
+                        must=[FieldCondition(key="user_id", match=MatchValue(value=user_id))]
+                    ),
+                    limit=top_k,
+                    with_payload=True,
+                )
+                # Normalise to the same dict shape mem0.search() returns
+                result_list = [
+                    {
+                        "id": str(hit.id),
+                        "memory": hit.payload.get("memory") or hit.payload.get("data", ""),
+                        "data": hit.payload.get("data", ""),
+                        "score": hit.score,
+                        "metadata": {
+                            k: v
+                            for k, v in hit.payload.items()
+                            if k not in ("memory", "data", "hash")
+                        },
+                        "user_id": hit.payload.get("user_id", user_id),
+                    }
+                    for hit in raw
+                ]
+                logger.info("search_mode=direct user=%s results=%d", user_id, len(result_list))
+            except Exception as exc:
+                logger.warning(
+                    "Direct Qdrant search failed, falling back to mem0: %s", exc
+                )
+                results = await asyncio.to_thread(
+                    self._mem0_client.search,
+                    query=query,
+                    user_id=user_id,
+                    limit=top_k,
+                )
+                result_list = results if isinstance(results, list) else results.get("results", [])
 
         search_results: list[MemorySearchResult] = []
-        result_list = results if isinstance(results, list) else results.get("results", [])
 
         for result in result_list:
-            # Mem0 returns memory in metadata.memory when using direct Qdrant writes
-            result_metadata = result.get("metadata", {})
-            memory_content = result.get("memory") or result_metadata.get(
-                "memory", result.get("content", "")
+            # Mem0 returns memory in metadata.memory when using direct Qdrant writes.
+            # metadata can be None explicitly (not just absent), so coerce to {}.
+            result_metadata = result.get("metadata") or {}
+            # mem0 stores content under "data" key in Qdrant payloads.
+            # Fall through "memory" → "data" → metadata "memory" → "content" → "".
+            memory_content = (
+                result.get("memory")
+                or result.get("data")
+                or result_metadata.get("memory", result.get("content", ""))
             )
             memory_id = result.get("id", str(uuid.uuid4()))
             similarity = result.get("score", result.get("similarity", 0.0))

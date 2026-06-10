@@ -2985,6 +2985,9 @@ def _proxy_config_from_env() -> ProxyConfig:
         max_keepalive_connections=_get_env_int("HEADROOM_MAX_KEEPALIVE", 100),
         http2=_get_env_bool("HEADROOM_HTTP2", True),
         mode=normalize_proxy_mode(_get_env_str("HEADROOM_MODE", PROXY_MODE_TOKEN)),
+        anthropic_pre_upstream_memory_context_timeout_seconds=_get_env_float(
+            "HEADROOM_MEMORY_CONTEXT_TIMEOUT", 15.0
+        ),
     )
 
 

@@ -1,12 +1,51 @@
 services:
   headroom-proxy:
-    build: .
-    command: ["--host", "0.0.0.0"]
+#    build: .
+#    image: ${HEADROOM_IMAGE:-ghcr.io/chopratejas/headroom:latest}
+    image: headroom-proxy:latest
+    entrypoint: ["headroom", "proxy"]
+    command: ["--host", "0.0.0.0", "--memory", "--anthropic-pre-upstream-memory-context-timeout-seconds", "30"]
+    volumes:
+#      For SSL interception with Zscaler, mount the Zscaler root certificate into the container and set the appropriate environment variables.
+#      - ${HOME}/.corporate-certs/zscaler.crt:/etc/ssl/certs/zscaler.crt:ro
+      - ${HOME}/.headroom/memory:/data/memory
+      - ${HOME}/.headroom/db:/home/nonroot/.headroom/
     environment:
       - HEADROOM_HOST=0.0.0.0
-      # if you want to use a custom OpenAI-compatible API endpoint,
-      # uncomment and set the following line with the desired URL
-      # - OPENAI_TARGET_API_URL=https://api.x.ai
+      - OPENAI_TARGET_API_URL=http://host.docker.internal:1234/v1
+      - HEADROOM_MEMORY_BACKEND=qdrant-neo4j
+      - HEADROOM_WORKSPACE_DIR=/data/memory
+      - HEADROOM_QDRANT_URL=http://qdrant:6333
+      - HEADROOM_MEMORY_NEO4J_URI=neo4j://neo4j:7687
+      - HEADROOM_MEMORY_NEO4J_USER=neo4j
+      - HEADROOM_MEMORY_NEO4J_PASSWORD=devpassword
+      - OPENAI_API_KEY=local
+      # Embedder endpoint — defaults to OPENAI_TARGET_API_URL if not set.
+      # Override to point embeddings at a different service (e.g. Ollama).
+      - HEADROOM_EMBEDDER_URL=http://host.docker.internal:11434/v1
+      - HEADROOM_EMBEDDER_MODEL=nomic-embed-text-v1.5.Q4_K_M.gguf
+      - HEADROOM_EMBEDDER_DIMS=768
+
+      # LLM model for mem0 memory extraction
+      - HEADROOM_LLM_MODEL=gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf
+
+      # Memory search mode for qdrant-neo4j backend:
+      #   "direct" — embed + Qdrant vector search only (default, ~2-3s, recommended)
+      #   "mem0"   — full mem0 search including Neo4j graph relationships (~20s)
+      - HEADROOM_QDRANT_SEARCH_MODE=direct
+
+      # Memory partition strategy for qdrant-neo4j backend:
+      #   "project"      — all users on the same repo share one KB (default, recommended)
+      #   "user_project" — each user has their own silo per repo (alice::my-repo)
+      - HEADROOM_QDRANT_PARTITION=project
+
+      # Memory context search timeout (seconds). Local LLM embedders are slow —
+      # 15s is safe for nomic-embed-text on LM Studio. Default was 2s (too short).
+      - HEADROOM_MEMORY_CONTEXT_TIMEOUT=30
+#      For SSL interception with Zscaler, set environment variables to point to the mounted certificate.
+#      - REQUESTS_CA_BUNDLE=/etc/ssl/certs/zscaler.crt
+#      - CURL_CA_BUNDLE=/etc/ssl/certs/zscaler.crt
+#      - SSL_CERT_FILE=/etc/ssl/certs/zscaler.crt
     ports:
       - "8787:8787"
     healthcheck:
